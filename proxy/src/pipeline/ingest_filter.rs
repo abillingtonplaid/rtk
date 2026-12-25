@@ -615,6 +615,20 @@ fn responses_shell_text(text: &str) -> bool {
         })
 }
 
+fn shorten_shell_output(item: &mut Value, thresholds: Thresholds, filter: &mut Filter) {
+    if let Some(Value::String(text)) = item.get_mut("output") {
+        if text.len() <= thresholds.max_tokens || !responses_shell_text(text) {
+            return;
+        }
+        let before = filter.saved;
+        if let Some(reduced) = filter.process(text, None) {
+            if filter.saved > before {
+                *text = reduced;
+            }
+        }
+    }
+}
+
 fn filter_responses_shell_outputs(body: &mut Value, thresholds: Thresholds) -> i64 {
     let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return 0;
@@ -633,7 +647,13 @@ fn filter_responses_shell_outputs(body: &mut Value, thresholds: Thresholds) -> i
             Some("function_call")
                 if matches!(
                     item["name"].as_str(),
-                    Some("shell" | "shell_command" | "exec_command" | "functions.exec_command")
+                    Some(
+                        "bash"
+                            | "shell"
+                            | "shell_command"
+                            | "exec_command"
+                            | "functions.exec_command"
+                    )
                 ) =>
             {
                 seen_calls.insert(call_id.to_owned());
@@ -646,17 +666,7 @@ fn filter_responses_shell_outputs(body: &mut Value, thresholds: Thresholds) -> i
             Some("function_call_output" | "custom_tool_call_output")
                 if seen_calls.contains(call_id) =>
             {
-                if let Some(Value::String(text)) = item.get_mut("output") {
-                    if text.len() <= thresholds.max_tokens || !responses_shell_text(text) {
-                        continue;
-                    }
-                    let before = filter.saved;
-                    if let Some(reduced) = filter.process(text, None) {
-                        if filter.saved > before {
-                            *text = reduced;
-                        }
-                    }
-                }
+                shorten_shell_output(item, thresholds, &mut filter);
             }
             _ => {}
         }
@@ -824,6 +834,52 @@ impl Transform for IngestFilterTransform {
 mod tests {
     use super::*;
     use crate::model::Provider;
+
+    #[test]
+    fn responses_keep_short_lines_when_the_marker_costs_more() {
+        let mut body = serde_json::json!({"input":[
+            {"type":"function_call","name":"bash","call_id":"cmd","arguments":"{}"},
+            {"type":"function_call_output","call_id":"cmd","output":"a\nb\nc\nd"}
+        ]});
+        let original = body.clone();
+        let thresholds = Thresholds {
+            max_tokens: 2,
+            head: 1,
+            tail: 1,
+        };
+        assert_eq!(filter_responses_shell_outputs(&mut body, thresholds), 0);
+        assert_eq!(body, original);
+    }
+
+    #[tokio::test]
+    async fn omp_bash_only_shortens_paired_text_in_opt_in_responses() {
+        let output = format!("first line\n{}last line\n", "test output\n".repeat(4000));
+        let body = serde_json::json!({
+            "model":"gpt-5-codex", "stream":true, "reasoning":{"effort":"high"},
+            "input":[
+                {"type":"function_call","name":"bash","call_id":"cmd","arguments":"{}"},
+                {"type":"function_call","name":"read","call_id":"file","arguments":"{}"},
+                {"type":"function_call_output","call_id":"file","output":output},
+                {"type":"function_call_output","call_id":"cmd","output":output},
+                {"type":"function_call_output","call_id":"image","output":[
+                    {"type":"input_image","image_url":"data:image/png;base64,AA=="}
+                ]}
+            ]
+        });
+        let mut request = req(Provider::OpenaiResponses, body.clone());
+        let mut transform = IngestFilterTransform::fixed(CompressionLevel::Balanced);
+        transform.on_request(&mut request).await.unwrap();
+        assert_eq!(request.body, body);
+
+        transform.responses_shell = true;
+        transform.on_request(&mut request).await.unwrap();
+        let short = request.body["input"][3]["output"].as_str().unwrap();
+        assert!(short.len() < output.len());
+        assert!(short.starts_with("first line") && short.ends_with("last line\n"));
+        assert!(request.tokens_saved > 0);
+        request.body["input"][3]["output"] = output.into();
+        assert_eq!(request.body, body);
+    }
 
     #[tokio::test]
     async fn responses_saves_context_only_when_enabled() {
